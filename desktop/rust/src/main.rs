@@ -1,6 +1,8 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod core;
+#[allow(dead_code)]
+mod remap;
 mod tables;
 
 #[cfg(windows)]

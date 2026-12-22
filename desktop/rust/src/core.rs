@@ -525,6 +525,8 @@ pub struct Settings {
     pub digits_hotkey: String,
     /// Optional third shortcut: expand a snippet trigger into its text. Empty = off.
     pub snippets_hotkey: String,
+    /// Key remapping (rules in remap.txt) is applied by a keyboard hook while this is on.
+    pub remap: bool,
 }
 
 impl Default for Settings {
@@ -538,6 +540,7 @@ impl Default for Settings {
             hotkey: DEFAULT_HOTKEY.to_string(),
             digits_hotkey: DIGITS_HOTKEY.to_string(),
             snippets_hotkey: SNIPPETS_HOTKEY.to_string(),
+            remap: false,
         }
     }
 }
@@ -571,6 +574,7 @@ impl Settings {
                         s.hotkey = format_hotkey(v);
                     }
                 }
+                "remap" => s.remap = parse_bool(v, s.remap),
                 "snippets_hotkey" => {
                     if v.is_empty() {
                         s.snippets_hotkey = String::new();
@@ -607,7 +611,8 @@ impl Settings {
              # digits_hotkey: Western digits <-> Arabic-Indic digits (0123 <-> \u{660}\u{661}\u{662}\u{663}). Leave empty to turn it off.\r\n\
              digits_hotkey={}\r\n\
              # snippets_hotkey: type a trigger word and press it to get its text (edit the list in Settings). Leave empty to turn it off.\r\n\
-             snippets_hotkey={}\r\n",
+             snippets_hotkey={}\r\n\
+             remap={}\r\n",
             self.hotkey,
             self.direction.as_str(),
             b(self.enabled),
@@ -616,6 +621,7 @@ impl Settings {
             b(self.switch_lang),
             self.digits_hotkey,
             self.snippets_hotkey,
+            b(self.remap),
         )
     }
 }
@@ -696,6 +702,7 @@ mod tests {
             hotkey: "Ctrl+Alt+Shift+K".into(),
             digits_hotkey: String::new(),
             snippets_hotkey: "Ctrl+Alt+Shift+E".into(),
+            remap: true,
         };
         assert_eq!(Settings::parse(&s.serialize()), s);
         assert_eq!(Settings::parse(""), Settings::default());

@@ -68,6 +68,7 @@ const CF_UNICODETEXT: u32 = 13;
 // menu command ids
 const ID_SETTINGS: usize = 1000;
 const ID_SNIPPETS: usize = 1005;
+const ID_REMAP: usize = 1006;
 const ID_ENABLED: usize = 1001;
 const ID_LASTWORD: usize = 1002;
 const ID_SWITCHLANG: usize = 1003;
@@ -821,6 +822,7 @@ fn show_menu(hwnd: HWND) {
         append(menu, MF_STRING | 0x1, 0, &format!("Baddel  ({})", s.hotkey)); // 0x1 = MF_GRAYED
         append(menu, MF_STRING, ID_SETTINGS, "Settings...");
         append(menu, MF_STRING, ID_SNIPPETS, "Snippets...");
+        append(menu, MF_STRING, ID_REMAP, "Key remap...");
         append(menu, MF_SEPARATOR, 0, "");
         append(menu, flag(s.enabled), ID_ENABLED, "Enabled");
 
@@ -986,6 +988,7 @@ fn on_command(hwnd: HWND, id: usize) {
     match id {
         ID_SETTINGS => open_settings(),
         ID_SNIPPETS => open_snippets(),
+        ID_REMAP => open_remap(),
         ID_ENABLED => update_settings(|s| s.enabled = !s.enabled),
         ID_LASTWORD => update_settings(|s| s.last_word = !s.last_word),
         ID_SWITCHLANG => update_settings(|s| s.switch_lang = !s.switch_lang),
@@ -1005,11 +1008,13 @@ fn on_command(hwnd: HWND, id: usize) {
         ID_RELOAD => {
             let fresh = load_settings();
             let fresh_snippets = load_snippets();
+            load_rules();
             if let Some(app) = APP.lock().unwrap().as_mut() {
                 app.settings = fresh;
                 app.snippets = fresh_snippets;
             }
             register_hotkey(hwnd);
+            sync_remap();
             balloon("Baddel", &format!("Settings reloaded. Shortcut: {}", settings().hotkey));
         }
         ID_WEBSITE => open_shell(WEBSITE, None),
@@ -1107,6 +1112,7 @@ const C_DG_STATUS: usize = 2005;
 const C_SNIPPETS: usize = 2006;
 const C_SN_STATUS: usize = 2007;
 const C_SN_EDIT: usize = 2008;
+const C_REMAP_BTN: usize = 2009;
 const C_DIR_AUTO: usize = 2010;
 const C_DIR_AR2EN: usize = 2011;
 const C_DIR_EN2AR: usize = 2012;
@@ -1348,6 +1354,7 @@ fn build_settings_window(hwnd: HWND) {
     let ui = Ui { hwnd, font, dpi };
 
     ui.check("Enabled", 16, 12, 200, C_ENABLED);
+    ui.add("BUTTON", "Key remap...", BS_PUSHBUTTON as u32 | WS_TABSTOP, 0, 340, 8, 128, 26, C_REMAP_BTN);
     ui.label("Shortcut:", 16, 44, 70, 20, 0);
     let hk = ui.add("EDIT", "", ES_AUTOHSCROLL as u32 | WS_TABSTOP, WS_EX_CLIENTEDGE, 90, 40, 170, 24, C_HOTKEY);
     unsafe {
@@ -1482,6 +1489,7 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                 C_DIGITS if code == EN_CHANGE => refresh_digits(hwnd),
                 C_SNIPPETS if code == EN_CHANGE => refresh_snippets(hwnd),
                 C_SN_EDIT if code == BN_CLICKED => open_snippets(),
+                C_REMAP_BTN if code == BN_CLICKED => open_remap(),
                 C_TRY_IN if code == EN_CHANGE => refresh_try(hwnd),
                 C_DIR_AUTO | C_DIR_AR2EN | C_DIR_EN2AR if code == BN_CLICKED => refresh_try(hwnd),
                 C_LAST if code == BN_CLICKED => refresh_last_mode(hwnd),
@@ -1744,6 +1752,484 @@ fn open_snippets() {
     }
 }
 
+
+// ---------------------------------------------------------------------------
+// Key remapping: a keyboard hook on its own thread + the rules editor
+// ---------------------------------------------------------------------------
+
+use std::sync::atomic::{AtomicBool, AtomicU16};
+use std::sync::RwLock;
+
+use crate::remap::{self, Action as RAction, Lang, Rule, ShiftReq};
+use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyNameTextW, GetKeyboardLayout, KEYEVENTF_SCANCODE, KEYEVENTF_UNICODE};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    CallNextHookEx, GetWindowThreadProcessId, PeekMessageW, PostThreadMessageW, SetWindowsHookExW, UnhookWindowsHookEx,
+    KBDLLHOOKSTRUCT, WH_KEYBOARD_LL, WM_QUIT,
+};
+
+const REMAP_MARK: usize = 0x4241_4444; // marks the keys Baddel injects itself
+const WM_KEYUP_: u32 = 0x0101;
+const WM_SYSKEYUP_: u32 = 0x0105;
+
+static RULES: RwLock<Vec<Rule>> = RwLock::new(Vec::new());
+static HOOK_TID: AtomicU32 = AtomicU32::new(0);
+static HOOK_WANTED: AtomicBool = AtomicBool::new(false);
+#[allow(clippy::declare_interior_mutable_const)]
+const FALSE_: AtomicBool = AtomicBool::new(false);
+#[allow(clippy::declare_interior_mutable_const)]
+const ZERO16: AtomicU16 = AtomicU16::new(0);
+static HELD: [AtomicBool; 512] = [FALSE_; 512];
+static HELD_TO: [AtomicU16; 512] = [ZERO16; 512];
+
+fn remap_path() -> String {
+    let base = std::env::var("APPDATA").unwrap_or_else(|_| ".".to_string());
+    format!("{}\\{}\\remap.txt", base, APP_NAME)
+}
+
+fn load_rules() {
+    let list = std::fs::read_to_string(remap_path()).map(|t| remap::parse_rules(&t)).unwrap_or_default();
+    *RULES.write().unwrap() = list;
+}
+
+fn rules_copy() -> Vec<Rule> {
+    RULES.read().map(|r| r.clone()).unwrap_or_default()
+}
+
+fn change_rules<F: FnOnce(&mut Vec<Rule>)>(f: F) {
+    let list = {
+        let mut w = RULES.write().unwrap();
+        f(&mut w);
+        w.clone()
+    };
+    let path = remap_path();
+    if let Some(dir) = std::path::Path::new(&path).parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(&path, remap::serialize_rules(&list));
+    sync_remap();
+}
+
+/// Start or stop the keyboard hook so it only runs when remapping is on and there are rules.
+fn sync_remap() {
+    let want = settings().remap && !RULES.read().map(|r| r.is_empty()).unwrap_or(true);
+    HOOK_WANTED.store(want, Ordering::Relaxed);
+    let tid = HOOK_TID.load(Ordering::Relaxed);
+    if want && tid == 0 {
+        HOOK_TID.store(u32::MAX, Ordering::Relaxed); // starting
+        if std::thread::Builder::new().spawn(hook_thread).is_err() {
+            HOOK_TID.store(0, Ordering::Relaxed);
+        }
+    } else if !want && tid != 0 && tid != u32::MAX {
+        unsafe {
+            PostThreadMessageW(tid, WM_QUIT, 0, 0);
+        }
+    }
+}
+
+fn hook_thread() {
+    unsafe {
+        let mut msg: MSG = std::mem::zeroed();
+        PeekMessageW(&mut msg, null_mut(), 0, 0, 0); // creates this thread's message queue
+        let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_proc), GetModuleHandleW(null()), 0);
+        if hook.is_null() {
+            HOOK_TID.store(0, Ordering::Relaxed);
+            return;
+        }
+        let tid = GetCurrentThreadId();
+        HOOK_TID.store(tid, Ordering::Relaxed);
+        if HOOK_WANTED.load(Ordering::Relaxed) {
+            while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {}
+        }
+        UnhookWindowsHookEx(hook);
+        for h in HELD.iter() {
+            h.store(false, Ordering::Relaxed);
+        }
+        HOOK_TID.store(0, Ordering::Relaxed);
+        if HOOK_WANTED.load(Ordering::Relaxed) {
+            sync_remap(); // it was switched back on while this thread was stopping
+        }
+    }
+}
+
+fn scan_input(scan: u16, up: bool) -> INPUT {
+    let mut flags = KEYEVENTF_SCANCODE;
+    if scan & 0x100 != 0 {
+        flags |= KEYEVENTF_EXTENDEDKEY;
+    }
+    if up {
+        flags |= KEYEVENTF_KEYUP;
+    }
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: 0, wScan: scan & 0xFF, dwFlags: flags, time: 0, dwExtraInfo: REMAP_MARK } },
+    }
+}
+
+fn unicode_input(unit: u16, up: bool) -> INPUT {
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: 0,
+                wScan: unit,
+                dwFlags: KEYEVENTF_UNICODE | if up { KEYEVENTF_KEYUP } else { 0 },
+                time: 0,
+                dwExtraInfo: REMAP_MARK,
+            },
+        },
+    }
+}
+
+fn foreground_lang() -> u32 {
+    unsafe {
+        let w = GetForegroundWindow();
+        let tid = GetWindowThreadProcessId(w, null_mut());
+        (GetKeyboardLayout(tid) as usize as u32) & 0x3FF
+    }
+}
+
+/// Returns true when the key event was handled (and must not reach the program).
+fn handle_remap_key(key: u16, down: bool) -> bool {
+    let i = key as usize & 0x1FF;
+    if !down {
+        if HELD[i].swap(false, Ordering::Relaxed) {
+            let to = HELD_TO[i].swap(0, Ordering::Relaxed);
+            if to != 0 {
+                send(&[scan_input(to, true)]);
+            }
+            return true;
+        }
+        return false;
+    }
+    let Ok(rules) = RULES.try_read() else { return false };
+    if !rules.iter().any(|r| r.from == key) {
+        return false;
+    }
+    let shift = is_down(VK_SHIFT as i32);
+    let Some(rule) = remap::find_rule(&rules, foreground_lang(), key, shift) else { return false };
+    match &rule.action {
+        RAction::Key(to) => {
+            HELD[i].store(true, Ordering::Relaxed);
+            HELD_TO[i].store(*to, Ordering::Relaxed);
+            send(&[scan_input(*to, false)]);
+            true
+        }
+        RAction::Text(t) => {
+            if is_down(VK_CONTROL as i32) || is_down(VK_MENU as i32) {
+                return false; // keep shortcuts like Ctrl+<key> working
+            }
+            HELD[i].store(true, Ordering::Relaxed);
+            HELD_TO[i].store(0, Ordering::Relaxed);
+            let mut ev = Vec::new();
+            for u in t.encode_utf16() {
+                ev.push(unicode_input(u, false));
+                ev.push(unicode_input(u, true));
+            }
+            send(&ev);
+            true
+        }
+    }
+}
+
+unsafe extern "system" fn ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code == 0 {
+        let k = &*(lparam as *const KBDLLHOOKSTRUCT);
+        if k.dwExtraInfo != REMAP_MARK && (k.flags & 0x10) == 0 {
+            let w = wparam as u32;
+            let down = w == WM_KEYDOWN || w == WM_SYSKEYDOWN;
+            let up = w == WM_KEYUP_ || w == WM_SYSKEYUP_;
+            if down || up {
+                let key = (k.scanCode & 0xFF) as u16 | if k.flags & 1 != 0 { 0x100 } else { 0 };
+                if handle_remap_key(key, down) {
+                    return 1;
+                }
+            }
+        }
+    }
+    CallNextHookEx(null_mut(), code, wparam, lparam)
+}
+
+// ----- editor window -----
+
+static REMAP_HWND: AtomicUsize = AtomicUsize::new(0);
+static REMAP_FONT: AtomicUsize = AtomicUsize::new(0);
+static FROM_CODE: AtomicU32 = AtomicU32::new(0);
+static TO_CODE: AtomicU32 = AtomicU32::new(0);
+
+const R_ENABLE: usize = 4001;
+const R_LIST: usize = 4002;
+const R_LANG: usize = 4003;
+const R_SHIFT: usize = 4004;
+const R_FROM: usize = 4005;
+const R_OUT_TEXT: usize = 4006;
+const R_TEXT: usize = 4007;
+const R_OUT_KEY: usize = 4008;
+const R_TO: usize = 4009;
+const R_SWAP: usize = 4010;
+const R_ADD: usize = 4011;
+const R_DEL: usize = 4012;
+const CB_ADDSTRING_: u32 = 0x0143;
+const CB_GETCURSEL_: u32 = 0x0147;
+const CB_SETCURSEL_: u32 = 0x014E;
+
+fn key_name(code: u16) -> String {
+    let lparam = (((code & 0xFF) as i32) << 16) | (((code >> 8) & 1) as i32) << 24;
+    let mut buf = [0u16; 64];
+    let n = unsafe { GetKeyNameTextW(lparam, buf.as_mut_ptr(), buf.len() as i32) };
+    if n > 0 {
+        String::from_utf16_lossy(&buf[..n as usize])
+    } else {
+        format!("Key {:X}", code)
+    }
+}
+
+fn describe_rule(r: &Rule) -> String {
+    let lang = match r.lang {
+        Lang::Any => "All languages",
+        Lang::Arabic => "Arabic",
+        Lang::English => "English",
+    };
+    let shift = match r.shift {
+        ShiftReq::Any => "",
+        ShiftReq::With => " + Shift",
+        ShiftReq::Without => " (no Shift)",
+    };
+    let to = match &r.action {
+        RAction::Text(t) => format!("types  {}", t),
+        RAction::Key(k) => format!("acts as  {}", key_name(*k)),
+    };
+    format!("{}:  {}{}  {}", lang, key_name(r.from), shift, to)
+}
+
+fn refresh_rule_list(hwnd: HWND) {
+    unsafe {
+        let lb = GetDlgItem(hwnd, R_LIST as i32);
+        SendMessageW(lb, LB_RESETCONTENT, 0, 0);
+        for r in rules_copy() {
+            let w = wide(&describe_rule(&r));
+            SendMessageW(lb, LB_ADDSTRING, 0, w.as_ptr() as LPARAM);
+        }
+    }
+}
+
+fn combo_index(hwnd: HWND, id: usize) -> usize {
+    let r = unsafe { SendMessageW(GetDlgItem(hwnd, id as i32), CB_GETCURSEL_, 0, 0) };
+    if r < 0 {
+        0
+    } else {
+        r as usize
+    }
+}
+
+fn warn(hwnd: HWND, msg: &str) {
+    let t = wide(msg);
+    let c = wide("Baddel");
+    unsafe {
+        MessageBoxW(hwnd, t.as_ptr(), c.as_ptr(), MB_OK | MB_ICONWARNING);
+    }
+}
+
+fn add_rule(hwnd: HWND) {
+    let from = FROM_CODE.load(Ordering::Relaxed) as u16;
+    if from == 0 {
+        warn(hwnd, "Click the first box and press the key you want to change.");
+        return;
+    }
+    let lang = [Lang::Any, Lang::Arabic, Lang::English][combo_index(hwnd, R_LANG).min(2)];
+    let shift = [ShiftReq::Any, ShiftReq::With, ShiftReq::Without][combo_index(hwnd, R_SHIFT).min(2)];
+    let mut new_rules: Vec<Rule> = Vec::new();
+    if checked(hwnd, R_OUT_TEXT) {
+        let text = dlg_text(hwnd, R_TEXT);
+        if text.is_empty() {
+            warn(hwnd, "Type the text this key should produce (for example: @).");
+            return;
+        }
+        new_rules.push(Rule { lang, shift, from, action: RAction::Text(text) });
+    } else {
+        let to = TO_CODE.load(Ordering::Relaxed) as u16;
+        if to == 0 {
+            warn(hwnd, "Click the second box and press the key it should act as.");
+            return;
+        }
+        if to == from {
+            warn(hwnd, "Pick two different keys.");
+            return;
+        }
+        if checked(hwnd, R_SWAP) {
+            new_rules.extend(remap::swap_rules(lang, from, to));
+        } else {
+            new_rules.push(Rule { lang, shift, from, action: RAction::Key(to) });
+        }
+    }
+    change_rules(|rules| {
+        for r in new_rules {
+            remap::upsert(rules, r);
+        }
+    });
+    if !settings().remap {
+        update_settings(|s| s.remap = true);
+        set_checked(hwnd, R_ENABLE, true);
+        sync_remap();
+    }
+    refresh_rule_list(hwnd);
+}
+
+unsafe extern "system" fn scan_capture(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _id: usize,
+    which: usize,
+) -> LRESULT {
+    match msg {
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
+            let code = (((lparam >> 16) & 0xFF) as u32) | ((((lparam >> 24) & 1) as u32) << 8);
+            if code != 0 && wparam as u32 != 0x1B {
+                if which == 1 {
+                    FROM_CODE.store(code, Ordering::Relaxed);
+                } else {
+                    TO_CODE.store(code, Ordering::Relaxed);
+                }
+                let w = wide(&key_name(code as u16));
+                SetWindowTextW(hwnd, w.as_ptr());
+            }
+            0
+        }
+        WM_CHAR | WM_SYSCHAR => 0,
+        _ => DefSubclassProc(hwnd, msg, wparam, lparam),
+    }
+}
+
+unsafe extern "system" fn remap_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_COMMAND => {
+            let id = wparam & 0xFFFF;
+            match id {
+                R_ENABLE => {
+                    let on = checked(hwnd, R_ENABLE);
+                    update_settings(|s| s.remap = on);
+                    sync_remap();
+                }
+                R_ADD => add_rule(hwnd),
+                R_DEL => {
+                    let r = SendMessageW(GetDlgItem(hwnd, R_LIST as i32), LB_GETCURSEL, 0, 0);
+                    if r >= 0 {
+                        change_rules(|rules| {
+                            if (r as usize) < rules.len() {
+                                rules.remove(r as usize);
+                            }
+                        });
+                        refresh_rule_list(hwnd);
+                    }
+                }
+                x if x == IDCANCEL as usize => {
+                    DestroyWindow(hwnd);
+                }
+                _ => {}
+            }
+            0
+        }
+        WM_CLOSE => {
+            DestroyWindow(hwnd);
+            0
+        }
+        WM_DESTROY => {
+            REMAP_HWND.store(0, Ordering::Relaxed);
+            let f = REMAP_FONT.swap(0, Ordering::Relaxed);
+            if f != 0 {
+                DeleteObject(f as _);
+            }
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+fn open_remap() {
+    let existing = REMAP_HWND.load(Ordering::Relaxed) as HWND;
+    if !existing.is_null() {
+        unsafe {
+            SetForegroundWindow(existing);
+        }
+        return;
+    }
+    unsafe {
+        let hinst = GetModuleHandleW(null());
+        let class_name = wide("BaddelRemapWindow");
+        let mut wc: WNDCLASSW = std::mem::zeroed();
+        wc.lpfnWndProc = Some(remap_proc);
+        wc.hInstance = hinst;
+        wc.lpszClassName = class_name.as_ptr();
+        wc.hbrBackground = GetSysColorBrush(COLOR_BTNFACE);
+        wc.hIcon = LoadIconW(hinst, 1usize as *const u16);
+        RegisterClassW(&wc);
+
+        let dpi = GetDpiForSystem() as i32;
+        let style = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+        let mut rc = RECT { left: 0, top: 0, right: 500 * dpi / 96, bottom: 408 * dpi / 96 };
+        AdjustWindowRectEx(&mut rc, style, 0, 0);
+        let (w, h) = (rc.right - rc.left, rc.bottom - rc.top);
+        let x = (GetSystemMetrics(SM_CXSCREEN) - w) / 2;
+        let y = (GetSystemMetrics(SM_CYSCREEN) - h) / 3;
+        let title = wide("Baddel - Key remap");
+        let hwnd = CreateWindowExW(0, class_name.as_ptr(), title.as_ptr(), style, x, y, w, h, null_mut(), null_mut(), hinst, null());
+        if hwnd.is_null() {
+            return;
+        }
+        REMAP_HWND.store(hwnd as usize, Ordering::Relaxed);
+        FROM_CODE.store(0, Ordering::Relaxed);
+        TO_CODE.store(0, Ordering::Relaxed);
+
+        let face = wide("Segoe UI");
+        let font = CreateFontW(-(9 * dpi / 72), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr()) as usize;
+        REMAP_FONT.store(font, Ordering::Relaxed);
+        let ui = Ui { hwnd, font, dpi };
+
+        ui.check("Turn key remapping on", 16, 10, 300, R_ENABLE);
+        ui.add("LISTBOX", "", LBS_NOTIFY as u32 | WS_VSCROLL | WS_TABSTOP, WS_EX_CLIENTEDGE, 12, 38, 476, 120, R_LIST);
+
+        ui.add("BUTTON", "New rule", BS_GROUPBOX as u32, 0, 12, 166, 476, 196, 0);
+        ui.label("Language:", 24, 192, 70, 20, 0);
+        let lang = ui.add("COMBOBOX", "", 3 | WS_VSCROLL | WS_TABSTOP, 0, 98, 188, 130, 120, R_LANG);
+        ui.label("Shift:", 250, 192, 50, 20, 0);
+        let shift = ui.add("COMBOBOX", "", 3 | WS_VSCROLL | WS_TABSTOP, 0, 300, 188, 176, 120, R_SHIFT);
+        for t in ["All languages", "Arabic only", "English only"] {
+            let w = wide(t);
+            SendMessageW(lang, CB_ADDSTRING_, 0, w.as_ptr() as LPARAM);
+        }
+        for t in ["Shift or not", "Only with Shift", "Only without Shift"] {
+            let w = wide(t);
+            SendMessageW(shift, CB_ADDSTRING_, 0, w.as_ptr() as LPARAM);
+        }
+        SendMessageW(lang, CB_SETCURSEL_, 0, 0);
+        SendMessageW(shift, CB_SETCURSEL_, 0, 0);
+
+        ui.label("When I press this key:", 24, 226, 170, 20, 0);
+        let from = ui.add("EDIT", "", ES_AUTOHSCROLL as u32 | WS_TABSTOP, WS_EX_CLIENTEDGE, 200, 222, 150, 24, R_FROM);
+        SetWindowSubclass(from, Some(scan_capture), 1, 1);
+        ui.label("(click the box, then press the key)", 24, 248, 320, 18, 0);
+
+        ui.radio("Type this text:", 24, 274, 160, R_OUT_TEXT, true);
+        ui.add("EDIT", "", ES_AUTOHSCROLL as u32 | WS_TABSTOP, WS_EX_CLIENTEDGE, 200, 272, 150, 24, R_TEXT);
+        ui.radio("Act as this key:", 24, 304, 160, R_OUT_KEY, false);
+        let to = ui.add("EDIT", "", ES_AUTOHSCROLL as u32 | WS_TABSTOP, WS_EX_CLIENTEDGE, 200, 302, 150, 24, R_TO);
+        SetWindowSubclass(to, Some(scan_capture), 2, 2);
+        ui.check("Swap both ways", 362, 304, 120, R_SWAP);
+        CheckRadioButton(hwnd, R_OUT_TEXT as i32, R_OUT_KEY as i32, R_OUT_TEXT as i32);
+
+        ui.add("BUTTON", "Add rule", BS_DEFPUSHBUTTON as u32 | WS_TABSTOP, 0, 24, 330, 110, 26, R_ADD);
+        ui.add("BUTTON", "Delete selected rule", BS_PUSHBUTTON as u32 | WS_TABSTOP, 0, 12, 372, 160, 26, R_DEL);
+        ui.add("BUTTON", "Close", BS_PUSHBUTTON as u32 | WS_TABSTOP, 0, 392, 372, 96, 26, IDCANCEL as usize);
+
+        set_checked(hwnd, R_ENABLE, settings().remap);
+        refresh_rule_list(hwnd);
+        ShowWindow(hwnd, SW_SHOW);
+        SetForegroundWindow(hwnd);
+    }
+}
+
 pub fn run() {
     unsafe {
         // one copy only
@@ -1784,12 +2270,18 @@ pub fn run() {
 
         add_tray(hwnd);
         register_hotkey(hwnd);
+        load_rules();
+        sync_remap();
         SetTimer(hwnd, TIMER_LAYOUTS, 5000, None);
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
             let mut handled = false;
-            for h in [SETTINGS_HWND.load(Ordering::Relaxed), SNIPPETS_HWND.load(Ordering::Relaxed)] {
+            for h in [
+                SETTINGS_HWND.load(Ordering::Relaxed),
+                SNIPPETS_HWND.load(Ordering::Relaxed),
+                REMAP_HWND.load(Ordering::Relaxed),
+            ] {
                 let dlg = h as HWND;
                 if !dlg.is_null() && IsDialogMessageW(dlg, &msg) != 0 {
                     handled = true;
