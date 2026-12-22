@@ -2,7 +2,7 @@
 //! keyboard-layout switching and the "Start with Windows" registry entry.
 
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -12,7 +12,7 @@ use windows_sys::Win32::System::DataExchange::{
     OpenClipboard, SetClipboardData,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+use windows_sys::Win32::System::SystemInformation::{GetLocalTime, GetTickCount64};
 use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE};
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
@@ -328,7 +328,7 @@ fn wait_release(main_vks: &[u32]) {
 // ---------------------------------------------------------------------------
 
 fn open_clipboard() -> bool {
-    for _ in 0..20 {
+    for _ in 0..40 {
         if unsafe { OpenClipboard(null_mut()) } != 0 {
             return true;
         }
@@ -399,9 +399,14 @@ struct SavedClipboard {
 }
 
 /// Remember every memory-backed clipboard format so the user's clipboard survives.
-fn save_clipboard() -> SavedClipboard {
+/// `None` when the clipboard is busy (held by another program), so the caller can give up
+/// instead of waiting on it.
+fn save_clipboard() -> Option<SavedClipboard> {
     let mut items = Vec::new();
-    if open_clipboard() {
+    if !open_clipboard() {
+        return None;
+    }
+    {
         unsafe {
             let mut fmt = EnumClipboardFormats(0);
             while fmt != 0 {
@@ -424,7 +429,17 @@ fn save_clipboard() -> SavedClipboard {
             CloseClipboard();
         }
     }
-    SavedClipboard { items }
+    Some(SavedClipboard { items })
+}
+
+/// Reading some formats makes Windows ask the program that copied them to produce the data, and a
+/// busy or frozen program can take forever. Do it on a helper thread and stop waiting after `ms`.
+fn save_clipboard_timed(ms: u64) -> Option<SavedClipboard> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new().spawn(move || {
+        let _ = tx.send(save_clipboard());
+    }).ok()?;
+    rx.recv_timeout(Duration::from_millis(ms)).ok().flatten()
 }
 
 fn restore_clipboard(saved: SavedClipboard) {
@@ -707,7 +722,8 @@ fn do_action(kind: i32) {
     if let Some(hk) = parse_hotkey(text) {
         wait_release(&hotkey_vks(hk.vk));
     }
-    let saved = save_clipboard();
+    // clipboard busy or its owner not answering: skip this press instead of freezing
+    let Some(saved) = save_clipboard_timed(800) else { return };
     match kind {
         1 => fix_inner(&s, &Action { conv: &convert_digits, mode: LastMode::Word, switch: false, snip: false }),
         2 => {
@@ -905,6 +921,7 @@ fn layout_signature() -> Vec<usize> {
     layout_list().iter().map(|h| *h as usize).collect()
 }
 
+static BUSY_SINCE: AtomicU64 = AtomicU64::new(0);
 static LAYOUT_SIG: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 
 fn register_hotkey(hwnd: HWND) {
@@ -1012,7 +1029,27 @@ fn on_command(hwnd: HWND, id: usize) {
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_HOTKEY => {
-            do_action(if wparam as i32 >= SNIPPET_ID { 2 } else if wparam as i32 >= DIGITS_ID { 1 } else { 0 });
+            let kind = if wparam as i32 >= SNIPPET_ID {
+                2
+            } else if wparam as i32 >= DIGITS_ID {
+                1
+            } else {
+                0
+            };
+            // Work on a helper thread so the tray menu and settings never freeze, and ignore
+            // presses that arrive while the previous one is still running.
+            let now = GetTickCount64().max(1);
+            let prev = BUSY_SINCE.load(Ordering::Relaxed);
+            if prev == 0 || now.saturating_sub(prev) > 8000 {
+                BUSY_SINCE.store(now, Ordering::Relaxed);
+                let started = std::thread::Builder::new().spawn(move || {
+                    do_action(kind);
+                    BUSY_SINCE.store(0, Ordering::Relaxed);
+                });
+                if started.is_err() {
+                    BUSY_SINCE.store(0, Ordering::Relaxed);
+                }
+            }
             0
         }
         WM_TIMER if wparam == TIMER_LAYOUTS => {
