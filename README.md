@@ -31,6 +31,7 @@
 - **أرقام هندية (اختياري):** اختصار تاني منفصل `Ctrl+Alt+H` بيحوّل `2026` ↔ `٢٠٢٦` للنص المحدد. الاختصار العادي مابيلمسش الأرقام. تقدر تغيّره أو تقفله من الإعدادات.
 - **اختصارات نصية (Snippets):** اكتب `email` واضغط `Ctrl+Alt+E` تتحوّل لإيميلك الكامل. بتحدد الكلمات والنصوص من «Edit list» في الإعدادات. بتفهم الكلمة حتى لو كتبتها بلغة الكيبورد الغلط، وتدعم `{date}` و`{time}`.
 - **تبديل الأزرار (اختياري):** من «Key remap» تخلّي زرار يكتب حرف معين (زي `@` على زرار ط في العربي بس) أو تبدّل مكان زرارين، لكل لغة لوحدها. مقفول لحد ما تفعّله.
+- **واجهة عربي أو إنجليزي:** النوافذ والقوايم بتتبع لغة ويندوز، العربي من اليمين للشمال والإنجليزي من الشمال لليمين، وتقدر تغيّرها من الإعدادات.
 - **اختياري:** يبدّل لغة الكيبورد بعد التحويل، ويفتح مع ويندوز.
 - **بيحافظ على الكليب بورد** بتاعك زي ما كان.
 
@@ -67,6 +68,7 @@ A small, fast Windows app (written in Rust) that works in any program: Word, bro
 - **Hindi digits (optional):** a separate shortcut, `Ctrl+Alt+H`, turns `2026` ↔ `٢٠٢٦` in the selected text. The main shortcut never touches digits. Change or turn it off in Settings.
 - **Snippets:** type `email`, press `Ctrl+Alt+E`, and it becomes your full address. Manage the list from Settings > Edit list. It understands the trigger even if typed with the wrong keyboard language, and supports `{date}` and `{time}`.
 - **Key remap (optional):** make a key type a specific character (like `@` on the Arabic ط key, Arabic only) or swap two keys, per language. Off until you turn it on.
+- **Arabic or English interface:** windows and menus follow your Windows language (right-to-left for Arabic) and can be changed in Settings.
 - **Optional:** switch the keyboard language after converting, start with Windows.
 - **Your clipboard is restored** after every conversion.
 

@@ -1,6 +1,6 @@
 [package]
 name = "baddel"
-version = "2.1.0"
+version = "2.2.0"
 edition = "2021"
 description = "Fix text typed in the wrong keyboard language (Arabic <-> English), anywhere on Windows"
 license = "MIT"
@@ -11,6 +11,7 @@ build = "build.rs"
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
   "Win32_Foundation",
+  "Win32_Globalization",
   "Win32_Graphics_Gdi",
   "Win32_Security",
   "Win32_System_DataExchange",

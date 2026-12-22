@@ -527,6 +527,8 @@ pub struct Settings {
     pub snippets_hotkey: String,
     /// Key remapping (rules in remap.txt) is applied by a keyboard hook while this is on.
     pub remap: bool,
+    /// Language of the app's own windows and menus: auto (follow Windows), ar or en.
+    pub ui_lang: String,
 }
 
 impl Default for Settings {
@@ -541,6 +543,7 @@ impl Default for Settings {
             digits_hotkey: DIGITS_HOTKEY.to_string(),
             snippets_hotkey: SNIPPETS_HOTKEY.to_string(),
             remap: false,
+            ui_lang: "auto".to_string(),
         }
     }
 }
@@ -572,6 +575,12 @@ impl Settings {
                 "hotkey" => {
                     if parse_hotkey(v).is_some() {
                         s.hotkey = format_hotkey(v);
+                    }
+                }
+                "language" => {
+                    let l = v.trim().to_ascii_lowercase();
+                    if matches!(l.as_str(), "auto" | "ar" | "en") {
+                        s.ui_lang = l;
                     }
                 }
                 "remap" => s.remap = parse_bool(v, s.remap),
@@ -612,7 +621,9 @@ impl Settings {
              digits_hotkey={}\r\n\
              # snippets_hotkey: type a trigger word and press it to get its text (edit the list in Settings). Leave empty to turn it off.\r\n\
              snippets_hotkey={}\r\n\
-             remap={}\r\n",
+             remap={}\r\n\
+             # language: auto (follow Windows), ar or en\r\n\
+             language={}\r\n",
             self.hotkey,
             self.direction.as_str(),
             b(self.enabled),
@@ -622,6 +633,7 @@ impl Settings {
             self.digits_hotkey,
             self.snippets_hotkey,
             b(self.remap),
+            self.ui_lang,
         )
     }
 }
@@ -703,6 +715,7 @@ mod tests {
             digits_hotkey: String::new(),
             snippets_hotkey: "Ctrl+Alt+Shift+E".into(),
             remap: true,
+            ui_lang: "ar".to_string(),
         };
         assert_eq!(Settings::parse(&s.serialize()), s);
         assert_eq!(Settings::parse(""), Settings::default());

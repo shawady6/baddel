@@ -11,6 +11,7 @@ use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData, GetClipboardSequenceNumber,
     OpenClipboard, SetClipboardData,
 };
+use windows_sys::Win32::Globalization::GetUserDefaultUILanguage;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::SystemInformation::{GetLocalTime, GetTickCount64};
 use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE};
@@ -146,6 +147,32 @@ fn save_settings(s: &Settings) {
         let _ = std::fs::create_dir_all(dir);
     }
     let _ = std::fs::write(&path, s.serialize());
+}
+
+/// True when the app's own windows and menus should be in Arabic (and laid out right to left).
+fn ar() -> bool {
+    match settings().ui_lang.as_str() {
+        "ar" => true,
+        "en" => false,
+        _ => (unsafe { GetUserDefaultUILanguage() } & 0x3FF) == 0x01,
+    }
+}
+
+fn t(en: &str) -> String {
+    crate::i18n::tr(ar(), en)
+}
+
+fn tf(en: &str, args: &[&str]) -> String {
+    crate::i18n::tf(ar(), en, args)
+}
+
+/// Extended window style for a window of this app: mirrored for Arabic.
+fn layout_ex() -> u32 {
+    if ar() {
+        0x0040_0000 // WS_EX_LAYOUTRTL
+    } else {
+        0
+    }
 }
 
 fn snippets_path() -> String {
@@ -805,7 +832,7 @@ fn flag(on: bool) -> u32 {
 }
 
 fn append(menu: windows_sys::Win32::UI::WindowsAndMessaging::HMENU, flags: u32, id: usize, text: &str) {
-    let w = wide(text);
+    let w = wide(&t(text));
     unsafe {
         AppendMenuW(menu, flags, id, w.as_ptr());
     }
@@ -829,7 +856,7 @@ fn show_menu(hwnd: HWND) {
         append(dir, flag(s.direction == Direction::Auto), ID_DIR_AUTO, "Auto (word by word)");
         append(dir, flag(s.direction == Direction::ArToEn), ID_DIR_AR2EN, "Arabic -> English");
         append(dir, flag(s.direction == Direction::EnToAr), ID_DIR_EN2AR, "English -> Arabic");
-        let dir_title = wide("Direction");
+        let dir_title = wide(&t("Direction"));
         AppendMenuW(menu, MF_POPUP, dir as usize, dir_title.as_ptr());
 
         for (i, p) in PRESETS.iter().enumerate() {
@@ -837,7 +864,7 @@ fn show_menu(hwnd: HWND) {
         }
         append(keys, MF_SEPARATOR, 0, "");
         append(keys, MF_STRING, ID_OPEN_FILE, "Custom: edit the settings file...");
-        let keys_title = wide("Shortcut");
+        let keys_title = wide(&t("Shortcut"));
         AppendMenuW(menu, MF_POPUP, keys as usize, keys_title.as_ptr());
 
         append(menu, flag(s.last_word), ID_LASTWORD, "Convert the last word when nothing is selected");
@@ -851,7 +878,8 @@ fn show_menu(hwnd: HWND) {
         let mut pt = POINT { x: 0, y: 0 };
         GetCursorPos(&mut pt);
         SetForegroundWindow(hwnd); // required, otherwise the menu does not close when clicking elsewhere
-        TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, pt.x, pt.y, 0, hwnd, null());
+        let rtl = if ar() { 0x8000 } else { 0 }; // TPM_LAYOUTRTL
+        TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | rtl, pt.x, pt.y, 0, hwnd, null());
         PostMessageW(hwnd, WM_NULL, 0, 0);
         DestroyMenu(menu); // also destroys the submenus
     }
@@ -958,12 +986,12 @@ fn register_hotkey_ex(hwnd: HWND, announce: bool) {
                     }
                 }
                 if !main_ok && announce {
-                    balloon("Baddel", &format!("{} ({}) is already used by another program. Pick another one in Settings.", text, name));
+                    balloon("Baddel", &tf("{} ({}) is already used by another program. Pick another one in Settings.", &[text, &t(name)]));
                 }
             }
             None => {
                 if announce {
-                    balloon("Baddel", &format!("The {} in the settings file is not valid.", name));
+                    balloon("Baddel", &tf("The {} in the settings file is not valid.", &[&t(name)]));
                 }
             }
         }
@@ -995,7 +1023,7 @@ fn on_command(hwnd: HWND, id: usize) {
         ID_STARTUP => {
             let now_on = startup_entry().is_some();
             if !set_startup(!now_on) {
-                balloon("Baddel", "Could not change the Start with Windows setting.");
+                balloon("Baddel", &t("Could not change the Start with Windows setting."));
             }
         }
         ID_DIR_AUTO => update_settings(|s| s.direction = Direction::Auto),
@@ -1015,7 +1043,7 @@ fn on_command(hwnd: HWND, id: usize) {
             }
             register_hotkey(hwnd);
             sync_remap();
-            balloon("Baddel", &format!("Settings reloaded. Shortcut: {}", settings().hotkey));
+            balloon("Baddel", &tf("Settings reloaded. Shortcut: {}", &[&settings().hotkey]));
         }
         ID_WEBSITE => open_shell(WEBSITE, None),
         ID_EXIT => unsafe {
@@ -1025,7 +1053,7 @@ fn on_command(hwnd: HWND, id: usize) {
             let preset = format_hotkey(PRESETS[i - ID_PRESET_BASE]);
             update_settings(|s| s.hotkey = preset.clone());
             register_hotkey(hwnd);
-            balloon("Baddel", &format!("Shortcut is now {}", preset));
+            balloon("Baddel", &tf("Shortcut is now {}", &[preset.as_str()]));
         }
         _ => {}
     }
@@ -1113,6 +1141,8 @@ const C_SNIPPETS: usize = 2006;
 const C_SN_STATUS: usize = 2007;
 const C_SN_EDIT: usize = 2008;
 const C_REMAP_BTN: usize = 2009;
+const C_UILANG: usize = 2011;
+static LANG_CHANGED: AtomicBool = AtomicBool::new(false);
 const C_DIR_AUTO: usize = 2010;
 const C_DIR_AR2EN: usize = 2011;
 const C_DIR_EN2AR: usize = 2012;
@@ -1130,6 +1160,7 @@ struct Ui {
     hwnd: HWND,
     font: usize,
     dpi: i32,
+    ar: bool,
 }
 
 impl Ui {
@@ -1140,7 +1171,7 @@ impl Ui {
     fn add(&self, class: &str, text: &str, style: u32, ex: u32, x: i32, y: i32, w: i32, h: i32, id: usize) -> HWND {
         unsafe {
             let c = wide(class);
-            let t = wide(text);
+            let t = wide(&crate::i18n::tr(self.ar, text));
             let h_ctl = CreateWindowExW(
                 ex,
                 c.as_ptr(),
@@ -1212,8 +1243,8 @@ fn refresh_try(hwnd: HWND) {
 fn refresh_hotkey(hwnd: HWND) {
     let text = dlg_text(hwnd, C_HOTKEY);
     let msg = match parse_hotkey(&text) {
-        Some(hk) => format!("OK  {}", hotkey_text(hk.mods, hk.vk).unwrap_or_else(|| format_hotkey(&text))),
-        None => "Click the box and press the keys".to_string(),
+        Some(hk) => tf("OK  {}", &[&hotkey_text(hk.mods, hk.vk).unwrap_or_else(|| format_hotkey(&text))]),
+        None => t("Click the box and press the keys"),
     };
     set_dlg_text(hwnd, C_HK_STATUS, &msg);
 }
@@ -1221,11 +1252,11 @@ fn refresh_hotkey(hwnd: HWND) {
 fn refresh_digits(hwnd: HWND) {
     let text = dlg_text(hwnd, C_DIGITS);
     let msg = if text.trim().is_empty() {
-        "Off  (press the keys to turn on)".to_string()
+        t("Off  (press the keys to turn on)")
     } else {
         match parse_hotkey(&text) {
-            Some(hk) => format!("OK  {}", hotkey_text(hk.mods, hk.vk).unwrap_or_else(|| format_hotkey(&text))),
-            None => "Click the box and press the keys".to_string(),
+            Some(hk) => tf("OK  {}", &[&hotkey_text(hk.mods, hk.vk).unwrap_or_else(|| format_hotkey(&text))]),
+            None => t("Click the box and press the keys"),
         }
     };
     set_dlg_text(hwnd, C_DG_STATUS, &msg);
@@ -1234,13 +1265,13 @@ fn refresh_digits(hwnd: HWND) {
 fn refresh_snippets(hwnd: HWND) {
     let text = dlg_text(hwnd, C_SNIPPETS);
     let msg = if text.trim().is_empty() {
-        "Off"
+        t("Off")
     } else if parse_hotkey(&text).is_some() {
-        "OK"
+        t("OK")
     } else {
-        "Press the keys"
+        t("Press the keys")
     };
-    set_dlg_text(hwnd, C_SN_STATUS, msg);
+    set_dlg_text(hwnd, C_SN_STATUS, &msg);
 }
 
 fn refresh_last_mode(hwnd: HWND) {
@@ -1269,6 +1300,14 @@ fn load_into_dialog(hwnd: HWND, s: &Settings) {
     set_checked(hwnd, C_LAST, s.last_word);
     set_checked(hwnd, C_SWITCH, s.switch_lang);
     set_checked(hwnd, C_STARTUP, startup_entry().is_some());
+    let idx = match s.ui_lang.as_str() {
+        "ar" => 1,
+        "en" => 2,
+        _ => 0,
+    };
+    unsafe {
+        SendMessageW(GetDlgItem(hwnd, C_UILANG as i32), CB_SETCURSEL_, idx, 0);
+    }
     set_dlg_text(hwnd, C_TRY_IN, "hgsghl ugd;l");
     refresh_hotkey(hwnd);
     refresh_digits(hwnd);
@@ -1280,7 +1319,7 @@ fn load_into_dialog(hwnd: HWND, s: &Settings) {
 fn save_from_dialog(hwnd: HWND) -> bool {
     let hk_text = dlg_text(hwnd, C_HOTKEY);
     if parse_hotkey(&hk_text).is_none() {
-        let t = wide("The shortcut is not valid.\nUse modifiers plus a key, for example Ctrl+Shift+X.");
+        let t = wide(&t("The shortcut is not valid.\nUse modifiers plus a key, for example Ctrl+Shift+X."));
         let c = wide("Baddel");
         unsafe {
             MessageBoxW(hwnd, t.as_ptr(), c.as_ptr(), MB_OK | MB_ICONWARNING);
@@ -1296,7 +1335,7 @@ fn save_from_dialog(hwnd: HWND) -> bool {
             Some(_) => None,
         };
         if let Some(msg) = bad {
-            let t = wide(msg);
+            let t = wide(&t(msg));
             let c = wide("Baddel");
             unsafe {
                 MessageBoxW(hwnd, t.as_ptr(), c.as_ptr(), MB_OK | MB_ICONWARNING);
@@ -1314,7 +1353,7 @@ fn save_from_dialog(hwnd: HWND) -> bool {
             Some(_) => None,
         };
         if let Some(msg) = bad {
-            let t = wide(msg);
+            let t = wide(&t(msg));
             let c = wide("Baddel");
             unsafe {
                 MessageBoxW(hwnd, t.as_ptr(), c.as_ptr(), MB_OK | MB_ICONWARNING);
@@ -1328,7 +1367,16 @@ fn save_from_dialog(hwnd: HWND) -> bool {
     let mode = if checked(hwnd, C_LAST_WORD) { LastMode::Word } else { LastMode::Run };
     let switch = checked(hwnd, C_SWITCH);
     let hotkey = format_hotkey(&hk_text);
+    let new_lang = match combo_index(hwnd, C_UILANG) {
+        1 => "ar",
+        2 => "en",
+        _ => "auto",
+    };
+    if new_lang != settings().ui_lang {
+        LANG_CHANGED.store(true, Ordering::Relaxed);
+    }
     update_settings(|s| {
+        s.ui_lang = new_lang.to_string();
         s.enabled = enabled;
         s.direction = direction;
         s.last_word = last;
@@ -1340,7 +1388,7 @@ fn save_from_dialog(hwnd: HWND) -> bool {
     });
     let want_startup = checked(hwnd, C_STARTUP);
     if want_startup != startup_entry().is_some() && !set_startup(want_startup) {
-        balloon("Baddel", "Could not change the Start with Windows setting.");
+        balloon("Baddel", &t("Could not change the Start with Windows setting."));
     }
     register_hotkey(hwnd_main());
     true
@@ -1351,9 +1399,17 @@ fn build_settings_window(hwnd: HWND) {
     let face = wide("Segoe UI");
     let font = unsafe { CreateFontW(-(9 * dpi / 72), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr()) } as usize;
     SETTINGS_FONT.store(font, Ordering::Relaxed);
-    let ui = Ui { hwnd, font, dpi };
+    let ui = Ui { hwnd, font, dpi, ar: ar() };
 
-    ui.check("Enabled", 16, 12, 200, C_ENABLED);
+    ui.check("Enabled", 16, 12, 88, C_ENABLED);
+    ui.label("Language:", 108, 14, 62, 20, 0);
+    let ul = ui.add("COMBOBOX", "", 3 | WS_VSCROLL | WS_TABSTOP, 0, 172, 9, 150, 100, C_UILANG);
+    unsafe {
+    for item in ["Auto / \u{62a}\u{644}\u{642}\u{627}\u{626}\u{64a}", "\u{627}\u{644}\u{639}\u{631}\u{628}\u{64a}\u{629}", "English"] {
+        let w = wide(item);
+        SendMessageW(ul, CB_ADDSTRING_, 0, w.as_ptr() as LPARAM);
+    }
+    }
     ui.add("BUTTON", "Key remap...", BS_PUSHBUTTON as u32 | WS_TABSTOP, 0, 340, 8, 128, 26, C_REMAP_BTN);
     ui.label("Shortcut:", 16, 44, 70, 20, 0);
     let hk = ui.add("EDIT", "", ES_AUTOHSCROLL as u32 | WS_TABSTOP, WS_EX_CLIENTEDGE, 90, 40, 170, 24, C_HOTKEY);
@@ -1480,6 +1536,9 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                 x if x == IDOK as usize => {
                     if save_from_dialog(hwnd) {
                         DestroyWindow(hwnd);
+                        if LANG_CHANGED.swap(false, Ordering::Relaxed) {
+                            open_settings(); // reopen so the window shows the new language
+                        }
                     }
                 }
                 x if x == IDCANCEL as usize => {
@@ -1539,8 +1598,8 @@ fn open_settings() {
         let (w, h) = (rc.right - rc.left, rc.bottom - rc.top);
         let x = (GetSystemMetrics(SM_CXSCREEN) - w) / 2;
         let y = (GetSystemMetrics(SM_CYSCREEN) - h) / 3;
-        let title = wide("Baddel - Settings");
-        let hwnd = CreateWindowExW(0, class_name.as_ptr(), title.as_ptr(), style, x, y, w, h, null_mut(), null_mut(), hinst, null());
+        let title = wide(&t("Baddel - Settings"));
+        let hwnd = CreateWindowExW(layout_ex(), class_name.as_ptr(), title.as_ptr(), style, x, y, w, h, null_mut(), null_mut(), hinst, null());
         if hwnd.is_null() {
             return;
         }
@@ -1612,7 +1671,7 @@ fn fill_snippet_fields(hwnd: HWND) {
 fn save_snippet(hwnd: HWND) {
     let trigger = dlg_text(hwnd, S_TRIG).replace('=', " ").trim().to_string();
     if trigger.is_empty() {
-        let t = wide("Type the trigger word first (for example: email).");
+        let t = wide(&t("Type the trigger word first (for example: email)."));
         let c = wide("Baddel");
         unsafe {
             MessageBoxW(hwnd, t.as_ptr(), c.as_ptr(), MB_OK | MB_ICONWARNING);
@@ -1712,8 +1771,8 @@ fn open_snippets() {
         let (w, h) = (rc.right - rc.left, rc.bottom - rc.top);
         let x = (GetSystemMetrics(SM_CXSCREEN) - w) / 2;
         let y = (GetSystemMetrics(SM_CYSCREEN) - h) / 3;
-        let title = wide("Baddel - Snippets");
-        let hwnd = CreateWindowExW(0, class_name.as_ptr(), title.as_ptr(), style, x, y, w, h, null_mut(), null_mut(), hinst, null());
+        let title = wide(&t("Baddel - Snippets"));
+        let hwnd = CreateWindowExW(layout_ex(), class_name.as_ptr(), title.as_ptr(), style, x, y, w, h, null_mut(), null_mut(), hinst, null());
         if hwnd.is_null() {
             return;
         }
@@ -1722,7 +1781,7 @@ fn open_snippets() {
         let face = wide("Segoe UI");
         let font = CreateFontW(-(9 * dpi / 72), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr()) as usize;
         SNIPPETS_FONT.store(font, Ordering::Relaxed);
-        let ui = Ui { hwnd, font, dpi };
+        let ui = Ui { hwnd, font, dpi, ar: ar() };
 
         ui.add("LISTBOX", "", LBS_NOTIFY as u32 | WS_VSCROLL | WS_TABSTOP, WS_EX_CLIENTEDGE, 12, 12, 150, 286, S_LIST);
         ui.label("Trigger (what you type):", 176, 12, 310, 18, 0);
@@ -1986,9 +2045,9 @@ fn key_name(code: u16) -> String {
 
 fn describe_rule(r: &Rule) -> String {
     let lang = match r.lang {
-        Lang::Any => "All languages",
-        Lang::Arabic => "Arabic",
-        Lang::English => "English",
+        Lang::Any => t("All languages"),
+        Lang::Arabic => t("Arabic"),
+        Lang::English => t("English"),
     };
     let shift = match r.shift {
         ShiftReq::Any => "",
@@ -1996,8 +2055,8 @@ fn describe_rule(r: &Rule) -> String {
         ShiftReq::Without => " (no Shift)",
     };
     let to = match &r.action {
-        RAction::Text(t) => format!("types  {}", t),
-        RAction::Key(k) => format!("acts as  {}", key_name(*k)),
+        RAction::Text(x) => format!("{}  {}", t("types"), x),
+        RAction::Key(k) => format!("{}  {}", t("acts as"), key_name(*k)),
     };
     format!("{}:  {}{}  {}", lang, key_name(r.from), shift, to)
 }
@@ -2023,7 +2082,7 @@ fn combo_index(hwnd: HWND, id: usize) -> usize {
 }
 
 fn warn(hwnd: HWND, msg: &str) {
-    let t = wide(msg);
+    let t = wide(&t(msg));
     let c = wide("Baddel");
     unsafe {
         MessageBoxW(hwnd, t.as_ptr(), c.as_ptr(), MB_OK | MB_ICONWARNING);
@@ -2173,8 +2232,8 @@ fn open_remap() {
         let (w, h) = (rc.right - rc.left, rc.bottom - rc.top);
         let x = (GetSystemMetrics(SM_CXSCREEN) - w) / 2;
         let y = (GetSystemMetrics(SM_CYSCREEN) - h) / 3;
-        let title = wide("Baddel - Key remap");
-        let hwnd = CreateWindowExW(0, class_name.as_ptr(), title.as_ptr(), style, x, y, w, h, null_mut(), null_mut(), hinst, null());
+        let title = wide(&t("Baddel - Key remap"));
+        let hwnd = CreateWindowExW(layout_ex(), class_name.as_ptr(), title.as_ptr(), style, x, y, w, h, null_mut(), null_mut(), hinst, null());
         if hwnd.is_null() {
             return;
         }
@@ -2185,7 +2244,7 @@ fn open_remap() {
         let face = wide("Segoe UI");
         let font = CreateFontW(-(9 * dpi / 72), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr()) as usize;
         REMAP_FONT.store(font, Ordering::Relaxed);
-        let ui = Ui { hwnd, font, dpi };
+        let ui = Ui { hwnd, font, dpi, ar: ar() };
 
         ui.check("Turn key remapping on", 16, 10, 300, R_ENABLE);
         ui.add("LISTBOX", "", LBS_NOTIFY as u32 | WS_VSCROLL | WS_TABSTOP, WS_EX_CLIENTEDGE, 12, 38, 476, 120, R_LIST);
@@ -2195,12 +2254,12 @@ fn open_remap() {
         let lang = ui.add("COMBOBOX", "", 3 | WS_VSCROLL | WS_TABSTOP, 0, 98, 188, 130, 120, R_LANG);
         ui.label("Shift:", 250, 192, 50, 20, 0);
         let shift = ui.add("COMBOBOX", "", 3 | WS_VSCROLL | WS_TABSTOP, 0, 300, 188, 176, 120, R_SHIFT);
-        for t in ["All languages", "Arabic only", "English only"] {
-            let w = wide(t);
+        for item in ["All languages", "Arabic only", "English only"] {
+            let w = wide(&t(item));
             SendMessageW(lang, CB_ADDSTRING_, 0, w.as_ptr() as LPARAM);
         }
-        for t in ["Shift or not", "Only with Shift", "Only without Shift"] {
-            let w = wide(t);
+        for item in ["Shift or not", "Only with Shift", "Only without Shift"] {
+            let w = wide(&t(item));
             SendMessageW(shift, CB_ADDSTRING_, 0, w.as_ptr() as LPARAM);
         }
         SendMessageW(lang, CB_SETCURSEL_, 0, 0);

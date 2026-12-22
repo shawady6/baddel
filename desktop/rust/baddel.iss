@@ -3,7 +3,7 @@
 ; Same AppId as the AutoHotkey installer, so it upgrades an existing install in place.
 
 #define AppName "Baddel"
-#define AppVersion "2.1.0"
+#define AppVersion "2.2.0"
 
 [Setup]
 AppId={{B7A1D3E2-5C4F-4E58-9A26-BADDE1000001}

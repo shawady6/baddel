@@ -2,6 +2,8 @@
 
 mod core;
 #[allow(dead_code)]
+mod i18n;
+#[allow(dead_code)]
 mod remap;
 mod tables;
 
